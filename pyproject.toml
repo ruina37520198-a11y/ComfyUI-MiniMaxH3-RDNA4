@@ -8,7 +8,7 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.urls]
-Repository = "https://github.com/Roland2531/ComfyUI-MiniMaxH3-RDNA4"
+Repository = "https://github.com/ruina37520198-a11y/ComfyUI-MiniMaxH3-RDNA4"
 "Pre-Converted Weights (Hugging Face)" = "https://huggingface.co/Roland2531/MiniMax-H3-RDNA4-RX9070"
 
 [tool.comfy]

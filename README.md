@@ -50,7 +50,7 @@ Clone into your `ComfyUI/custom_nodes/` folder (or install via ComfyUI Manager -
 
 ```bash
 cd ComfyUI/custom_nodes
-git clone https://github.com/Roland2531/ComfyUI-MiniMaxH3-RDNA4.git
+git clone https://github.com/ruina37520198-a11y/ComfyUI-MiniMaxH3-RDNA4.git
 ```
 
 No extra `pip` dependencies are needed — it uses ComfyUI's bundled ROCm PyTorch (`2.9+rocm7.2+`), `comfy_kitchen`, and `safetensors`.
