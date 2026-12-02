@@ -1,0 +1,17 @@
+[project]
+name = "comfyui-minimaxh3-rdna4"
+description = "AMD RDNA 4 (RX 9070) native HIP acceleration hooks, Windows WDDM VRAM tuning, and offline weight quantization/LoRA fusion scripts for MiniMax H3 FL2VA in ComfyUI."
+version = "1.0.0"
+license = { file = "LICENSE" }
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/Roland2531/ComfyUI-MiniMaxH3-RDNA4"
+"Pre-Converted Weights (Hugging Face)" = "https://huggingface.co/Roland2531/MiniMax-H3-RDNA4-RX9070"
+
+[tool.comfy]
+PublisherId = "roland2531"
+DisplayName = "ComfyUI-MiniMaxH3-RDNA4"
+Icon = ""
