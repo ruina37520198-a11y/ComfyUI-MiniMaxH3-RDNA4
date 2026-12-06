@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-minimaxh3-rdna4"
 description = "AMD RDNA 4 (RX 9070) native HIP acceleration hooks, Windows WDDM VRAM tuning, and offline weight quantization/LoRA fusion scripts for MiniMax H3 FL2VA in ComfyUI."
-version = "1.0.0"
+version = "1.1.0"
 license = { file = "LICENSE" }
 readme = "README.md"
 requires-python = ">=3.10"

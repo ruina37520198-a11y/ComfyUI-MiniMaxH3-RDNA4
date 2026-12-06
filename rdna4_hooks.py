@@ -24,11 +24,27 @@ Hooks installed (strictly scoped when running on AMD ROCm with native INT8/W4A8 
    and multi-condition CFG>1 runs), collapsing the spurious batch=2 probe and scaling by
    `MINIMAX_H3_RDNA4_ACT_SCALE` (default `0.60`).
 
-3. Startup environment controls:
-   - `MINIMAX_H3_RDNA4_DISABLE=1`      : Disables all hooks cleanly (checked live as well).
-   - `MINIMAX_H3_RDNA4_DISABLE_CLIP=1` : Disables only the Qwen3-VL W4A8 CLIP hook.
-   - `MINIMAX_H3_RDNA4_DISABLE_MEM=1`  : Disables only the MiniMaxH3 VRAM calibration hook.
-   - `MINIMAX_H3_RDNA4_ACT_SCALE=0.60` : Overrides packed-AV activation scale (clamped 0.35..1.00).
+3. `RAMPressureCache.ram_release` cyclic-VRAM leak guard & `pre_load_models_gpu` safety belt:
+   When 32 GB RAM tightens during Stage 2 loads, ComfyUI's default `RAMPressureCache` evicts
+   32B CLIP without calling `gc.collect()` or `soft_empty_cache()`, leaking up to 6.84 GiB of
+   `_combined_linear` cyclic GPU tensors and starving DiT. Running `gc.collect()` +
+   `cleanup_models()` + `soft_empty_cache()` immediately on cache eviction reclaims 100% of
+   leaked VRAM while preserving RAM eviction.
+
+4. Windows ROCm Dynamic WDDM Reserve (`extra_reserved_memory` compensation):
+   AMD ROCm's `hipMemGetInfo()` on Windows WDDM does not subtract VRAM occupied by other
+   running GPU apps (e.g. Unity, Blender, local LLMs). A zero-subprocess Windows PDH reader
+   (<0.2 ms) adds only the excess background VRAM above the normal ~0.55 GiB desktop baseline
+   to `extra_reserved_memory()`, preventing 8x-10x PCIe GTT cliffs automatically and clearing
+   to +0.00 GiB as soon as background apps close (coexists cleanly with sibling RDNA 4 nodes).
+
+5. Startup / live environment controls:
+   - `MINIMAX_H3_RDNA4_DISABLE=1`             : Disables all hooks cleanly (checked live as well).
+   - `MINIMAX_H3_RDNA4_DISABLE_CLIP=1`        : Disables only the Qwen3-VL W4A8 CLIP hook.
+   - `MINIMAX_H3_RDNA4_DISABLE_MEM=1`         : Disables only the MiniMaxH3 VRAM calibration hook.
+   - `MINIMAX_H3_RDNA4_DISABLE_WDDM_GUARD=1`  : Disables Windows ROCm dynamic WDDM reserve.
+   - `MINIMAX_H3_RDNA4_DISABLE_RAM_CACHE_GC=1`: Disables `RAMPressureCache` cyclic-VRAM GC guard.
+   - `MINIMAX_H3_RDNA4_ACT_SCALE=0.60`        : Overrides packed-AV activation scale (0.35..1.00).
 """
 
 from __future__ import annotations
@@ -71,6 +87,8 @@ class HookConfig:
     activation_scale: float
     native_int8_formats: tuple[str, ...]
     reason: str
+    ram_cache_gc_guard: bool = False
+    wddm_dynamic_reserve: bool = False
 
 
 _CONFIG = HookConfig(
@@ -81,7 +99,32 @@ _CONFIG = HookConfig(
     activation_scale=0.60,
     native_int8_formats=(),
     reason="not_initialized",
+    ram_cache_gc_guard=False,
+    wddm_dynamic_reserve=False,
 )
+
+
+def _load_wddm_guard():
+    try:
+        from . import wddm_vram_guard
+        return wddm_vram_guard
+    except ImportError:
+        import importlib.util
+        from pathlib import Path
+
+        path = Path(__file__).resolve().with_name("wddm_vram_guard.py")
+        if not path.is_file():
+            return None
+        mod_name = f"{__name__}._wddm_vram_guard"
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            spec = importlib.util.spec_from_file_location(mod_name, str(path))
+            if spec is None or spec.loader is None:
+                return None
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+        return mod
 
 
 def _env_flag(name: str) -> bool:
@@ -105,11 +148,24 @@ def get_hook_state() -> dict:
     with _LOCK:
         cfg = _CONFIG
     env_disabled = _env_flag("MINIMAX_H3_RDNA4_DISABLE")
+    active = cfg.enabled and not env_disabled
     return {
         "installed": cfg.installed,
-        "enabled": cfg.enabled and not env_disabled,
-        "patch_clip_w4a8": cfg.patch_clip_w4a8 and not _env_flag("MINIMAX_H3_RDNA4_DISABLE_CLIP"),
-        "patch_minimax_mem": cfg.patch_minimax_mem and not _env_flag("MINIMAX_H3_RDNA4_DISABLE_MEM"),
+        "enabled": active,
+        "patch_clip_w4a8": active and cfg.patch_clip_w4a8 and not _env_flag("MINIMAX_H3_RDNA4_DISABLE_CLIP"),
+        "patch_minimax_mem": active and cfg.patch_minimax_mem and not _env_flag("MINIMAX_H3_RDNA4_DISABLE_MEM"),
+        "ram_cache_gc_guard": (
+            active
+            and cfg.ram_cache_gc_guard
+            and not _env_flag("MINIMAX_H3_RDNA4_DISABLE_RAM_CACHE_GC")
+            and not _env_flag("RDNA_VRAM_DISABLE_RAM_CACHE_GC")
+        ),
+        "wddm_dynamic_reserve": (
+            active
+            and cfg.wddm_dynamic_reserve
+            and not _env_flag("MINIMAX_H3_RDNA4_DISABLE_WDDM_GUARD")
+            and not _env_flag("RDNA_VRAM_DISABLE_DYNAMIC_RESERVE")
+        ),
         "activation_scale": cfg.activation_scale,
         "native_int8_formats": list(cfg.native_int8_formats),
         "reason": "disabled_by_env" if env_disabled else cfg.reason,
@@ -169,6 +225,8 @@ def install_rdna4_hooks() -> bool:
                 activation_scale=_read_activation_scale(),
                 native_int8_formats=(),
                 reason="disabled_by_env",
+                ram_cache_gc_guard=False,
+                wddm_dynamic_reserve=False,
             )
             logging.info("[ComfyUI-MiniMaxH3-RDNA4] Disabled via MINIMAX_H3_RDNA4_DISABLE=1")
             return False
@@ -294,6 +352,21 @@ def install_rdna4_hooks() -> bool:
             _calibrated_estimate_memory._minimax_rdna4_patched = True
             comfy.sampler_helpers.estimate_memory = _calibrated_estimate_memory
 
+        # 3) Shared RAMPressureCache cyclic-VRAM leak guard & Windows ROCm Dynamic WDDM Reserve.
+        guard_st = {"ram_cache_gc_guard": False, "wddm_dynamic_reserve": False}
+        guard_mod = _load_wddm_guard()
+        if guard_mod is not None:
+            try:
+                guard_st = guard_mod.install_wddm_vram_guards(
+                    mm,
+                    log_tag="ComfyUI-MiniMaxH3-RDNA4",
+                    global_disable_env="MINIMAX_H3_RDNA4_DISABLE",
+                    disable_wddm_env="MINIMAX_H3_RDNA4_DISABLE_WDDM_GUARD",
+                    disable_ram_gc_env="MINIMAX_H3_RDNA4_DISABLE_RAM_CACHE_GC",
+                )
+            except Exception as exc:
+                logging.warning("[ComfyUI-MiniMaxH3-RDNA4] WDDM/RAM-cache guard skipped (%s)", type(exc).__name__)
+
         _CONFIG = HookConfig(
             installed=True,
             enabled=True,
@@ -302,11 +375,15 @@ def install_rdna4_hooks() -> bool:
             activation_scale=act_scale,
             native_int8_formats=native_int8_fmts,
             reason="active",
+            ram_cache_gc_guard=bool(guard_st.get("ram_cache_gc_guard", False)),
+            wddm_dynamic_reserve=bool(guard_st.get("wddm_dynamic_reserve", False)),
         )
         logging.info(
-            "[ComfyUI-MiniMaxH3-RDNA4] Installed RDNA 4 hooks (formats=%s, activation_scale=%.2f)",
+            "[ComfyUI-MiniMaxH3-RDNA4] Installed RDNA 4 hooks (formats=%s, activation_scale=%.2f, ram_cache_gc=%s, wddm_dynamic_reserve=%s)",
             ",".join(native_int8_fmts),
             act_scale,
+            _CONFIG.ram_cache_gc_guard,
+            _CONFIG.wddm_dynamic_reserve,
         )
         _log_wddm_advisory(mm, dev)
         return True

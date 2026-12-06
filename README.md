@@ -2,7 +2,7 @@
 
 **Native AMD RDNA 4 (Radeon RX 9070 / RX 9070 XT, 16 GB VRAM / 32 GB RAM, Windows ROCm) accelerator for [MiniMax H3 FL2VA](https://huggingface.co/Comfy-Org/MiniMax-H3) (joint 24fps Video + 32 kHz Stereo Audio) in ComfyUI.**
 
-Drop-in standard ComfyUI custom node (`ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-RDNA4`) — **zero modifications to ComfyUI core files**. Removes the 4 bottlenecks that previously made MiniMax H3 crawl or crash on 16 GB AMD Windows systems, achieving **6.76 s/it on 5.17s 480p** (27s pure sampling, **11.9× faster** than stock) and **23.7 s/it on full 5.17s native 768p (`1344×768`)** while preserving `W6A8` temporal fidelity (`cos = 0.99982`, `relL2 = 0.0198`, temporal L1 `2.11–3.10`)!
+Drop-in standard ComfyUI custom node (`ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-RDNA4`) — **zero modifications to ComfyUI core files**. Removes the 6 bottlenecks that previously made MiniMax H3 crawl or crash on 16 GB AMD Windows systems, achieving **6.76 s/it on 5.17s 480p** (27s pure sampling, **11.9× faster** than stock), **8.08 s/it even while background 3D/Unity apps hold ~4 GB VRAM** (vs `63.17 s/it` without dynamic WDDM reserve), and **23.7 s/it on full 5.17s native 768p (`1344×768`)** while preserving `W6A8` temporal fidelity (`cos = 0.99982`, `relL2 = 0.0198`, temporal L1 `2.11–3.10`)!
 
 ---
 
@@ -15,13 +15,15 @@ Drop-in standard ComfyUI custom node (`ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-RD
 | **`864×480` `124f` (5.17s) 4-step T2VA** | Stock `W6A8 + LoRA + SDPA` | `142.1s` | `348.2s` | `80.7 s/it` | `6.2s` | `3.26` |
 | **`864×480` `124f` (5.17s) 4-step T2VA** | Stock `W6A8 + Runtime LoRA` (`resv 4.0`) | `18.2s` | `>800s` | `246.5 s/it` | — | — |
 | **`864×480` `124f` (5.17s) 4-step T2VA** | **This Pack (`W6A8 Fused + Sage INT8 + resv 4.0`)** | **`18.2s`** (`7.8×`) | **`43.7s`** (`27.1s` pure) | **`6.76 s/it`** (**`11.9×`**) | `6.3s` | **`2.11`** (silky smooth!) |
+| **`864×480` `124f` w/ 3.9 GB bg GPU apps (Unity)** | Before v1.1 (`resv 4.0` + `RAMPressureCache` leak) | `21s` | `>240s` (timeout) | `63.17 s/it` | — | — |
+| **`864×480` `124f` w/ 3.9 GB bg GPU apps (Unity)** | **v1.1 (`RAM-Cache GC + Dynamic WDDM Reserve`)** | **`21s`** | **`24.8s`** (3-step) | **`8.08 s/it`** (**`7.8×`**) | **`6.3s`** | Zero WDDM spill (`13.32G` peak) |
 | **Native 768p `1344×768` `124f` (5.17s) 4-step** | **This Pack (`W6A8 Fused + Sage INT8 + resv 4.0`)** | **`18.2s`** | **`110.1s`** (`95s` pure) | **`23.73 s/it`** | `10.4s` | **`3.10`** (silky smooth!) |
 | **I2VA `640×640` `73f` (3.04s) 8-step Anime** | Stock `NVFP4 + W6A8 + LoRA` | `>360s` (timeout) | — | — | — | — |
 | **I2VA `640×640` `73f` (3.04s) 8-step Anime** | **This Pack (`W6A8 8-step Fused + Sage INT8 + resv 4.0`)** | **`19.7s`** (**`>18×`**) | **`47.3s`** | **`~4.0 s/it`** | `5.2s` | Smooth natural motion |
 
 ---
 
-## What This Pack Fixes (4 Root-Cause Breakthroughs)
+## What This Pack Fixes (6 Root-Cause Breakthroughs)
 
 1. **Qwen3-VL-32B Native RDNA 4 W4A8 + Bypassing ComfyUI's Forced FP32 Dequant Lock (`142s → 18.2s`, I2V `>360s → 19.7s`)**
    - Stock `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` uses emulated NVFP4 on AMD + 100 AWQ `pre_quant_scale` tensors.
@@ -39,6 +41,14 @@ Drop-in standard ComfyUI custom node (`ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-RD
 
 4. **Calibrated `MiniMaxH3` Packed-AV Activation Memory Estimation**
    - Stock `comfy.sampler_helpers.estimate_memory` always probes with `batch_size * 2` (even for single-condition Turbo `BasicGuider`, CFG=1) and overestimates packed AV activation memory by ~2×. Our hook fixes single-cond probing and calibrates the activation estimate to `0.60×` strictly for `MiniMaxH3` models (multi-cond CFG>1 remains safely accounted for).
+
+5. **`RAMPressureCache` 6.84 GiB Cyclic-VRAM Leak Guard (ComfyUI 0.46+ on 32 GB RAM)**
+   - When 32 GB system RAM tightens during Stage 2 DiT loads, ComfyUI's default `RAMPressureCache.ram_release()` deletes the 32B `CLIPLoader` cache entry without running `gc.collect()` or `soft_empty_cache()`. Because `comfy.ops._combined_linear` (`q/k/v` + `gate/up`, 65% of Qwen3-VL-32B weights) holds Python reference cycles, **`~6.84 GiB` of live GPU tensors stay leaked on the GPU**, starving `MiniMaxH3` from `9.29 GiB` down to `3.12 GiB` loaded (`43–80 s/it`).
+   - Our `RAMPressureCache.ram_release` guard + zero-overhead `pre_load_models_gpu` orphan-tensor safety belt runs `gc.collect()` + `cleanup_models()` + `soft_empty_cache()` right on cache eviction, reclaiming 100% of leaked cyclic GPU tensors while keeping system RAM eviction intact.
+
+6. **Windows ROCm Dynamic WDDM Reserve (`63.17 s/it → 8.08 s/it` with Background GPU Apps)**
+   - Unlike NVIDIA `cudaMemGetInfo()`, AMD ROCm's `hipMemGetInfo()` on Windows WDDM does **not** subtract VRAM dedicated to other running apps (Unity, Blender, browsers, local LLMs). ComfyUI therefore assumes all 16 GiB are free and breaches Windows WDDM's `~14.5 GiB` dedicated GDDR6 wall, demoting active tensors to PCIe GTT (`8×–10×` slowdown).
+   - A zero-subprocess Windows PDH reader (`<0.2 ms`, strictly filtered to the active discrete GPU LUID) automatically adds only the excess background VRAM above the normal `~0.55 GiB` desktop baseline to `extra_reserved_memory()` — and drops right back to `+0.00 GiB` as soon as background apps close (no ComfyUI restart needed, zero double-patching alongside `ComfyUI-QwenImage21-RDNA4`).
 
 ---
 
@@ -96,11 +106,19 @@ Drag and drop either flat, self-contained workflow from `workflows/` into ComfyU
 - `workflows/MiniMaxH3_T2VA_RX9070_4step_W6A8.json` (5.17s `864×480` 4-step T2VA)
 - `workflows/MiniMaxH3_I2VA_RX9070_8step_W6A8.json` (3.04s `640×640` 8-step I2VA)
 
-An optional read-only **`MiniMax H3 RDNA 4 Status`** node (under `MiniMax H3 / RDNA4`) reports active hooks, VRAM headroom, `--reserve-vram`, and attention backend. Control hooks at startup via environment variables:
+An optional read-only **`MiniMax H3 RDNA 4 Status`** node (under `MiniMax H3 / RDNA4`) reports active hooks, VRAM headroom, `--reserve-vram`, live dynamic WDDM reserve, and attention backend. Control hooks via environment variables:
 - `MINIMAX_H3_RDNA4_DISABLE=1` — disables all hooks cleanly
 - `MINIMAX_H3_RDNA4_DISABLE_CLIP=1` — disables only the `MiniMaxQwen3VL` W4A8 hook
 - `MINIMAX_H3_RDNA4_DISABLE_MEM=1` — disables only the `MiniMaxH3` VRAM calibration hook
+- `MINIMAX_H3_RDNA4_DISABLE_WDDM_GUARD=1` (or `RDNA_VRAM_DISABLE_DYNAMIC_RESERVE=1`) — disables Windows ROCm dynamic WDDM reserve live
+- `MINIMAX_H3_RDNA4_DISABLE_RAM_CACHE_GC=1` (or `RDNA_VRAM_DISABLE_RAM_CACHE_GC=1`) — disables `RAMPressureCache` cyclic-VRAM GC guard live
 - `MINIMAX_H3_RDNA4_ACT_SCALE=0.60` — overrides single-condition activation calibration (`0.35..1.00`)
+
+Run the zero-GPU pure-CPU verification suite anytime:
+
+```powershell
+.\python_embeded\python.exe ComfyUI\custom_nodes\ComfyUI-MiniMaxH3-RDNA4\tests\test_minimax_rdna4_cpu.py
+```
 
 ---
 
@@ -110,7 +128,7 @@ An optional read-only **`MiniMax H3 RDNA 4 Status`** node (under `MiniMax H3 / R
 2. **下載權重或自行轉檔**：
    - 直接從 Hugging Face [Roland2531/MiniMax-H3-RDNA4-RX9070](https://huggingface.co/Roland2531/MiniMax-H3-RDNA4-RX9070) 下載預轉好的 `qwen3vl_32b_minimax_h3_w4a8_rdna4.safetensors` 與 `minimax_h3_fl2va_turbo{4|8}_w6a8_fused.safetensors`（或用 `scripts/` 內附的逐層串流腳本自行從官方原檔轉出）。
    - 另由 [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) 下載兩個 VAE（`minimax_h3_sol_vae_int8_convrot.safetensors` 與 `minimax_h3_audio_vae_fp32.safetensors`）。
-3. **關鍵啟動參數**：Windows 16 GB 卡務必帶 **`--use-ck-attention --reserve-vram 4.0`**（避開 Windows WDDM ~12.5 GiB GTT 換頁牆，5.17 秒 480p 實測 **`6.76 s/it`**、原生 768p 5.17 秒實測 **`23.7 s/it`**，保留 `W6A8` 時序平滑度、`cos=0.99982`）。
+3. **關鍵啟動參數**：Windows 16 GB 卡務必帶 **`--use-ck-attention --reserve-vram 4.0`**（避開 Windows WDDM ~12.5 GiB GTT 換頁牆，5.17 秒 480p 實測 **`6.76 s/it`**、原生 768p 5.17 秒實測 **`23.7 s/it`**，保留 `W6A8` 時序平滑度、`cos=0.99982`）。v1.1 內建 **`RAMPressureCache` 6.84 GB 循環顯存外洩回收**與 **Windows ROCm 動態 WDDM 補償**，即使背景開著 Unity／Blender 佔用近 4 GB 顯存，也能自動從 `63.17 s/it` 穩回 **`8.08 s/it`**，關掉背景程式後免重啟自動恢復滿速。
 4. 拖入 `workflows/` 內建精簡直連工作流即可開跑（已直接把融合後的 `UNETLoader` 接到 `BasicGuider` 與 `BasicScheduler`，無須下載或掛載額外 LoRA 檔）。
 
 ---

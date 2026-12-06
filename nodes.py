@@ -6,6 +6,7 @@ import json
 import torch
 
 from .rdna4_hooks import get_hook_state
+from .wddm_vram_guard import get_active_wddm_extra_reserve_gib
 
 
 class MiniMaxH3RDNA4Status:
@@ -39,6 +40,12 @@ class MiniMaxH3RDNA4Status:
         try:
             import comfy.ldm.modules.attention as comfy_attn
             info["active_attention"] = getattr(comfy_attn.optimized_attention, "__name__", "unknown")
+        except Exception:
+            pass
+        try:
+            import comfy.model_management as mm
+            info["effective_reserved_vram_gib"] = round(mm.extra_reserved_memory() / (1024 ** 3), 2)
+            info["wddm_dynamic_reserve_extra_gib"] = get_active_wddm_extra_reserve_gib(mm)
         except Exception:
             pass
         try:
